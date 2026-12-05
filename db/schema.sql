@@ -1,8 +1,6 @@
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  id SERIAL PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
   age INTEGER,
   guild TEXT NOT NULL,
@@ -12,6 +10,8 @@ CREATE TABLE IF NOT EXISTS users (
   terms_accepted_at TEXT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_unique ON users (LOWER(username));
 
 CREATE TABLE IF NOT EXISTS profiles (
   user_id INTEGER PRIMARY KEY,
@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS profiles (
 );
 
 CREATE TABLE IF NOT EXISTS inventory_items (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   user_id INTEGER NOT NULL,
   item_name TEXT NOT NULL,
   quantity INTEGER NOT NULL DEFAULT 1,
@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS inventory_items (
 );
 
 CREATE TABLE IF NOT EXISTS inventory_pokemon (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   user_id INTEGER NOT NULL,
   pokemon_name TEXT NOT NULL,
   level INTEGER NOT NULL DEFAULT 5,
@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS pokemon_rosters (
 );
 
 CREATE TABLE IF NOT EXISTS chat_messages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   user_id INTEGER,
   username TEXT NOT NULL,
   message TEXT NOT NULL,
@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS guild_memberships (
 );
 
 CREATE TABLE IF NOT EXISTS guild_messages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   guild_name TEXT NOT NULL,
   user_id INTEGER,
   username TEXT NOT NULL,
@@ -81,14 +81,14 @@ CREATE TABLE IF NOT EXISTS guild_messages (
 CREATE INDEX IF NOT EXISTS guild_messages_guild_id ON guild_messages(guild_name, id);
 
 CREATE TABLE IF NOT EXISTS announcements (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   message TEXT NOT NULL,
   image_data TEXT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS shop_catalog (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   category TEXT NOT NULL CHECK (category IN ('item', 'pokemon')),
   name TEXT NOT NULL,
   price INTEGER NOT NULL DEFAULT 0,
@@ -101,7 +101,7 @@ CREATE TABLE IF NOT EXISTS shop_catalog (
 );
 
 CREATE TABLE IF NOT EXISTS roulette_prizes (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   prize_type TEXT NOT NULL CHECK (prize_type IN ('item', 'pokemon', 'coins', 'berries')),
   name TEXT NOT NULL,
   amount INTEGER NOT NULL DEFAULT 1,
@@ -114,7 +114,7 @@ CREATE TABLE IF NOT EXISTS roulette_prizes (
 );
 
 CREATE TABLE IF NOT EXISTS user_sanctions (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   user_id INTEGER NOT NULL,
   admin_user_id INTEGER NOT NULL,
   sanction_type TEXT NOT NULL CHECK (sanction_type IN ('warning', 'suspension', 'ban')),
@@ -125,7 +125,7 @@ CREATE TABLE IF NOT EXISTS user_sanctions (
 );
 
 CREATE TABLE IF NOT EXISTS account_deletion_requests (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   user_id INTEGER NOT NULL UNIQUE,
   reason TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -133,7 +133,7 @@ CREATE TABLE IF NOT EXISTS account_deletion_requests (
 );
 
 CREATE TABLE IF NOT EXISTS battle_requests (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   challenger_id INTEGER NOT NULL,
   opponent_id INTEGER NOT NULL,
   scope TEXT NOT NULL CHECK (scope IN ('guild', 'community')),
@@ -157,7 +157,7 @@ CREATE INDEX IF NOT EXISTS battle_requests_participants_status
   ON battle_requests(challenger_id, opponent_id, status, id);
 
 CREATE TABLE IF NOT EXISTS battle_messages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   battle_id INTEGER NOT NULL,
   user_id INTEGER NOT NULL,
   message TEXT NOT NULL,
@@ -177,7 +177,7 @@ CREATE TABLE IF NOT EXISTS training_bot_teams (
 );
 
 CREATE TABLE IF NOT EXISTS training_battles (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   user_id INTEGER NOT NULL,
   difficulty TEXT NOT NULL CHECK (difficulty IN ('easy', 'medium', 'hard')),
   level_band INTEGER NOT NULL CHECK (level_band BETWEEN 1 AND 100),

@@ -1,18 +1,15 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { createRequire } from 'node:module'
+import { allSql, createPostgresDatabase, runSql } from './helpers/postgres.mjs'
 
 const backendPath = fileURLToPath(new URL('../server.cjs', import.meta.url))
 const require = createRequire(new URL('../server.cjs', import.meta.url))
 const { chooseTrainingAction, createBattle, createBattleTeam, createTrainingTeam, hasTrainingActionRequest, initializeBattleEngine, PVP_FORMAT_ID } = require('./battleEngine.cjs')
 const { Dex } = require('pokemon-showdown')
-const sqlite3 = require('sqlite3').verbose()
 
 const reservePort = async () => {
   const server = createServer()
@@ -278,12 +275,11 @@ test('National Dex AG conserva seis Pokémon y Showdown permite cambiar durante 
 })
 
 test('los desafíos PvP usan Gen 9 Custom Game 6 vs 6 y liquidan los premios', { timeout: 45000 }, async (context) => {
-  const directory = mkdtempSync(join(tmpdir(), 'manzana-battle-test-'))
-  const databasePath = join(directory, 'battle.sqlite')
+  const database = await createPostgresDatabase()
   const port = await reservePort()
   const baseUrl = `http://127.0.0.1:${port}/api`
   const server = spawn(process.execPath, [backendPath], {
-    env: { ...process.env, PORT: String(port), DATABASE_PATH: databasePath, JWT_SECRET: 'battle-test-secret' },
+    env: { ...process.env, PORT: String(port), DATABASE_URL: database.databaseUrl, JWT_SECRET: 'battle-test-secret' },
     stdio: ['ignore', 'ignore', 'pipe'],
   })
   let serverError = ''
@@ -295,7 +291,7 @@ test('los desafíos PvP usan Gen 9 Custom Game 6 vs 6 y liquidan los premios', {
       server.kill('SIGTERM')
       await new Promise((resolve) => server.once('exit', resolve))
     }
-    rmSync(directory, { recursive: true, force: true })
+    await database.close()
   })
 
   let isReady = false
@@ -375,13 +371,11 @@ test('los desafíos PvP usan Gen 9 Custom Game 6 vs 6 y liquidan los premios', {
     makePokemonEntry('snorlax-opponent-4', 'Snorlax', 'Immunity', ['tackle']),
     makePokemonEntry('garchomp-opponent-5', 'Garchomp', 'Rough Skin', ['earthquake']),
   ]
-  const database = new sqlite3.Database(databasePath)
-  await new Promise((resolve, reject) => database.run(
+  await runSql(database.pool,
     'INSERT INTO inventory_pokemon (user_id, pokemon_name, level) VALUES (?, ?, 5), (?, ?, 5)',
     [challenger.user.id, 'Pikachu', challenger.user.id, 'Squirtle'],
-    (error) => error ? reject(error) : resolve(),
-  ))
-  await new Promise((resolve, reject) => database.run(
+  )
+  await runSql(database.pool,
     `INSERT INTO inventory_pokemon (user_id, pokemon_name, level) VALUES
       (?, 'Eevee', 5), (?, 'Snorlax', 5), (?, 'Garchomp', 5), (?, 'Dragonite', 5),
       (?, 'Pikachu', 5), (?, 'Squirtle', 5), (?, 'Eevee', 5), (?, 'Snorlax', 5), (?, 'Garchomp', 5)`,
@@ -389,9 +383,7 @@ test('los desafíos PvP usan Gen 9 Custom Game 6 vs 6 y liquidan los premios', {
       challenger.user.id, challenger.user.id, challenger.user.id, challenger.user.id,
       opponent.user.id, opponent.user.id, opponent.user.id, opponent.user.id, opponent.user.id,
     ],
-    (error) => error ? reject(error) : resolve(),
-  ))
-  await new Promise((resolve, reject) => database.close((error) => error ? reject(error) : resolve()))
+  )
   const challengerRoster = await request('/profile/pokemon-roster', {
     pokemonRoster: { team: challengerTeam, pc: [pcSquirtle] },
   }, challenger.token, 'PUT')
@@ -606,14 +598,11 @@ test('los desafíos PvP usan Gen 9 Custom Game 6 vs 6 y liquidan los premios', {
   assert.equal(challengerAfterTraining.body.bayas, forfeitedBattle.body.user.bayas)
   assert.equal(challengerAfterTraining.body.battleWins, forfeitedBattle.body.user.battleWins)
 
-  const outsiderDatabase = new sqlite3.Database(databasePath)
-  await new Promise((resolve, reject) => outsiderDatabase.run(
+  await runSql(database.pool,
     `INSERT INTO inventory_pokemon (user_id, pokemon_name, level) VALUES
       (?, 'Pikachu', 5), (?, 'Squirtle', 5), (?, 'Eevee', 5), (?, 'Snorlax', 5), (?, 'Garchomp', 5)`,
     [outsider.user.id, outsider.user.id, outsider.user.id, outsider.user.id, outsider.user.id],
-    (error) => error ? reject(error) : resolve(),
-  ))
-  await new Promise((resolve, reject) => outsiderDatabase.close((error) => error ? reject(error) : resolve()))
+  )
   const outsiderRoster = await request('/profile/pokemon-roster', {
     pokemonRoster: {
       team: [
@@ -642,10 +631,6 @@ test('los desafíos PvP usan Gen 9 Custom Game 6 vs 6 y liquidan los premios', {
   assert.equal(restartedTraining.body.battle.trainingDifficulty, 'medium')
   const abandonedRestart = await request(`/battles/training/${restartedTraining.body.battle.id}/abandon`, {}, challenger.token)
   assert.equal(abandonedRestart.status, 200)
-  const profileDatabase = new sqlite3.Database(databasePath)
-  const savedBotProfiles = await new Promise((resolve, reject) => {
-    profileDatabase.all('SELECT difficulty, level_band FROM training_bot_teams', (error, rows) => error ? reject(error) : resolve(rows))
-  })
-  await new Promise((resolve, reject) => profileDatabase.close((error) => error ? reject(error) : resolve()))
+  const savedBotProfiles = await allSql(database.pool, 'SELECT difficulty, level_band FROM training_bot_teams')
   assert.deepEqual(savedBotProfiles, [])
 })

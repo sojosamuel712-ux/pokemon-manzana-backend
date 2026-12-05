@@ -1,15 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
-import { createRequire } from 'node:module'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
+import { createPostgresDatabase, runSql } from './helpers/postgres.mjs'
 
-const require = createRequire(new URL('../server.cjs', import.meta.url))
-const sqlite3 = require('sqlite3').verbose()
 const backendPath = fileURLToPath(new URL('../server.cjs', import.meta.url))
 
 const reservePort = async () => {
@@ -20,17 +15,12 @@ const reservePort = async () => {
   return port
 }
 
-const runSql = (database, sql, params) => new Promise((resolve, reject) => {
-  database.run(sql, params, (error) => error ? reject(error) : resolve())
-})
-
 test('la ruleta entrega una categoría configurada y los canjes conservan sus ratios', { timeout: 40000 }, async (context) => {
-  const directory = mkdtempSync(join(tmpdir(), 'manzana-roulette-test-'))
-  const databasePath = join(directory, 'roulette.sqlite')
+  const database = await createPostgresDatabase()
   const port = await reservePort()
   const baseUrl = `http://127.0.0.1:${port}/api`
   const server = spawn(process.execPath, [backendPath], {
-    env: { ...process.env, PORT: String(port), DATABASE_PATH: databasePath, JWT_SECRET: 'roulette-test-secret' },
+    env: { ...process.env, PORT: String(port), DATABASE_URL: database.databaseUrl, JWT_SECRET: 'roulette-test-secret' },
     stdio: ['ignore', 'ignore', 'pipe'],
   })
   let serverError = ''
@@ -42,7 +32,7 @@ test('la ruleta entrega una categoría configurada y los canjes conservan sus ra
       server.kill('SIGTERM')
       await new Promise((resolve) => server.once('exit', resolve))
     }
-    rmSync(directory, { recursive: true, force: true })
+    await database.close()
   })
 
   let isReady = false
@@ -85,11 +75,9 @@ test('la ruleta entrega una categoría configurada y los canjes conservan sus ra
   }
 
   const adminAccount = await register('RouletteAdmin')
-  const database = new sqlite3.Database(databasePath)
-  await runSql(database, 'UPDATE users SET role_level = 1 WHERE id = ?', [adminAccount.user.id])
+  await runSql(database.pool, 'UPDATE users SET role_level = 1 WHERE id = ?', [adminAccount.user.id])
   const playerAccount = await register('RoulettePlayer')
-  await runSql(database, 'UPDATE profiles SET bronze_coins = 11, silver_coins = 3, gold_coins = 2 WHERE user_id = ?', [playerAccount.user.id])
-  await new Promise((resolve, reject) => database.close((error) => error ? reject(error) : resolve()))
+  await runSql(database.pool, 'UPDATE profiles SET bronze_coins = 11, silver_coins = 3, gold_coins = 2 WHERE user_id = ?', [playerAccount.user.id])
 
   const adminLogin = await request('/auth/login', { username: 'RouletteAdmin', password: 'test-password' })
   const playerLogin = await request('/auth/login', { username: 'RoulettePlayer', password: 'test-password' })
@@ -161,7 +149,7 @@ test('la ruleta entrega una categoría configurada y los canjes conservan sus ra
 
   const selectedPrizeType = categorySpin.body.category
   const spin = await request('/roulette/spin', { coinType: 'bronze', prizeType: selectedPrizeType, selectionToken: categorySpin.body.selectionToken }, playerLogin.body.token)
-  assert.equal(spin.status, 200, JSON.stringify(spin.body))
+  assert.equal(spin.status, 200, `${JSON.stringify(spin.body)}\n${serverError}`)
   assert.equal(spin.body.category, selectedPrizeType)
   assert.equal(spin.body.prize.name, `bronze ${selectedPrizeType === 'item' ? 'objeto' : 'Pokémon'}`)
   assert.equal(spin.body.user.mysteriousCoins.bronze, 10)
@@ -184,7 +172,7 @@ test('la ruleta entrega una categoría configurada y los canjes conservan sus ra
       prizeType: tierCategory.body.category,
       selectionToken: tierCategory.body.selectionToken,
     }, playerLogin.body.token)
-    assert.equal(tierSpin.status, 200, JSON.stringify(tierSpin.body))
+    assert.equal(tierSpin.status, 200, `${JSON.stringify(tierSpin.body)}\n${serverError}`)
     assert.equal(tierSpin.body.category, tierCategory.body.category)
     assert.equal(tierSpin.body.prize.prizeType, tierCategory.body.category)
     assert.equal(tierSpin.body.prize.name, `${coinType} ${tierCategory.body.category === 'item' ? 'objeto' : 'Pokémon'}`)

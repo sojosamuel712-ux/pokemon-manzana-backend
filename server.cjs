@@ -1,12 +1,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const express = require('express');
-const sqlite3 = require('sqlite3').verbose();
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const cors = require('cors');
-const { AsyncLocalStorage } = require('node:async_hooks');
 const { Dex } = require('pokemon-showdown');
+const { all, get, run, withTransaction } = require('./db/postgres.cjs');
+const { initializeDatabase } = require('./db/initialize.cjs');
 const { FORMAT_ID, PVP_FORMAT_ID, chooseTrainingAction, createBattle, createBattleTeam, createTrainingTeam, getBattleCry, getBattleMoveData, getBattleSprites, hasTrainingActionRequest, initializeBattleEngine, restoreBattle } = require('./battleEngine.cjs');
 const { getPokemonEvolution, normalizeEvolutionItemName } = require('./evolution.cjs');
 
@@ -19,23 +19,16 @@ const corsOrigins = (process.env.CORS_ORIGIN || (isProduction ? '' : 'http://loc
   .split(',')
   .map((origin) => origin.trim())
   .filter(Boolean);
-const databasePath = process.env.DATABASE_PATH || path.join(__dirname, 'db', 'manzana.sqlite');
 const trustProxyHops = process.env.TRUST_PROXY_HOPS === undefined ? 0 : Number(process.env.TRUST_PROXY_HOPS);
 if (isProduction && (!jwtSecret || jwtSecret.length < 32)) {
   throw new Error('En producción, JWT_SECRET debe tener al menos 32 caracteres aleatorios.');
 }
-if (isProduction && (!process.env.DATABASE_PATH || !path.isAbsolute(databasePath))) {
-  throw new Error('En producción, DATABASE_PATH debe apuntar a una ruta absoluta en almacenamiento persistente.');
-}
 if (!Number.isSafeInteger(trustProxyHops) || trustProxyHops < 0) {
   throw new Error('TRUST_PROXY_HOPS debe ser un entero no negativo.');
 }
-fs.mkdirSync(path.dirname(databasePath), { recursive: true });
-const schemaPath = path.join(__dirname, 'db', 'schema.sql');
 const modelDirectory = path.resolve(process.env.MODEL_DIRECTORY || path.join(__dirname, 'models'));
 const spriteDirectory = path.resolve(process.env.SPRITE_DIRECTORY || path.join(__dirname, 'public', 'sprites'));
 const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'catalog.json'), 'utf8'));
-const db = new sqlite3.Database(databasePath);
 
 if (!process.env.JWT_SECRET && !isProduction) {
   console.warn('JWT_SECRET no está definido; se usará una clave de desarrollo.');
@@ -94,35 +87,12 @@ const loginRateLimit = createRateLimiter({
   message: 'Demasiados intentos de inicio de sesión. Inténtalo más tarde.',
 });
 
-const transactionContext = new AsyncLocalStorage();
-let transactionQueue = Promise.resolve();
 const coinColumns = { bronze: 'bronze_coins', silver: 'silver_coins', gold: 'gold_coins', diamond: 'diamond_coins' };
 const coinExchanges = {
   silver: { source: 'bronze', rate: 4 },
   gold: { source: 'silver', rate: 3 },
   diamond: { source: 'gold', rate: 2 },
 };
-
-const runRaw = (sql, params = []) => new Promise((resolve, reject) => {
-  db.run(sql, params, function onRun(error) {
-    if (error) reject(error);
-    else resolve({ id: this.lastID, changes: this.changes });
-  });
-});
-
-const getRaw = (sql, params = []) => new Promise((resolve, reject) => {
-  db.get(sql, params, (error, row) => {
-    if (error) reject(error);
-    else resolve(row);
-  });
-});
-
-const scheduleDatabaseOperation = (operation) => transactionContext.getStore()
-  ? operation()
-  : transactionQueue.then(operation);
-
-const run = (sql, params = []) => scheduleDatabaseOperation(() => runRaw(sql, params));
-const get = (sql, params = []) => scheduleDatabaseOperation(() => getRaw(sql, params));
 
 const getEffectiveGuildRole = (userRecord, membershipRole) => {
   const roleLevel = Number(userRecord?.role_level ?? 4);
@@ -140,194 +110,6 @@ const chooseWeightedEntry = (entries) => {
     if (roll < 0) return entry;
   }
   return entries.at(-1);
-};
-
-const allRaw = (sql, params = []) => new Promise((resolve, reject) => {
-  db.all(sql, params, (error, rows) => {
-    if (error) reject(error);
-    else resolve(rows);
-  });
-});
-
-const all = (sql, params = []) => scheduleDatabaseOperation(() => allRaw(sql, params));
-
-const withTransaction = (operation) => {
-  const transaction = transactionQueue.then(() => transactionContext.run(true, async () => {
-    let started = false;
-    try {
-      await runRaw('BEGIN IMMEDIATE TRANSACTION');
-      started = true;
-      const result = await operation();
-      await runRaw('COMMIT');
-      return result;
-    } catch (error) {
-      if (started) await runRaw('ROLLBACK');
-      throw error;
-    }
-  }));
-  transactionQueue = transaction.then(() => undefined, () => undefined);
-  return transaction;
-};
-
-const initializeDatabase = async () => {
-  await run('PRAGMA foreign_keys = ON');
-  const schema = fs.readFileSync(schemaPath, 'utf8');
-  await new Promise((resolve, reject) => {
-    db.exec(schema, (error) => (error ? reject(error) : resolve()));
-  });
-
-  const chatColumns = await all('PRAGMA table_info(chat_messages)');
-  if (!chatColumns.some((column) => column.name === 'guild_name')) {
-    await run('ALTER TABLE chat_messages ADD COLUMN guild_name TEXT');
-  }
-
-  const announcementColumns = await all('PRAGMA table_info(announcements)');
-  if (!announcementColumns.some((column) => column.name === 'image_data')) {
-    await run('ALTER TABLE announcements ADD COLUMN image_data TEXT');
-  }
-
-  const userColumns = await all('PRAGMA table_info(users)');
-  if (!userColumns.some((column) => column.name === 'role_level')) {
-    await run('ALTER TABLE users ADD COLUMN role_level INTEGER NOT NULL DEFAULT 4');
-  }
-  if (!userColumns.some((column) => column.name === 'terms_version')) {
-    await run("ALTER TABLE users ADD COLUMN terms_version TEXT NOT NULL DEFAULT ''");
-  }
-  if (!userColumns.some((column) => column.name === 'terms_accepted_at')) {
-    await run('ALTER TABLE users ADD COLUMN terms_accepted_at TEXT');
-  }
-
-  const inventoryPokemonColumns = await all('PRAGMA table_info(inventory_pokemon)');
-  if (!inventoryPokemonColumns.some((column) => column.name === 'shiny')) {
-    await run('ALTER TABLE inventory_pokemon ADD COLUMN shiny INTEGER NOT NULL DEFAULT 0');
-  }
-
-  const shopColumns = await all('PRAGMA table_info(shop_catalog)');
-  if (!shopColumns.some((column) => column.name === 'quantity')) {
-    await run('ALTER TABLE shop_catalog ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1');
-  }
-  if (!shopColumns.some((column) => column.name === 'shiny')) {
-    await run('ALTER TABLE shop_catalog ADD COLUMN shiny INTEGER NOT NULL DEFAULT 0');
-  }
-
-  const profileColumns = await all('PRAGMA table_info(profiles)');
-  if (!profileColumns.some((column) => column.name === 'diamond_coins')) {
-    await run('ALTER TABLE profiles ADD COLUMN diamond_coins INTEGER NOT NULL DEFAULT 0');
-  }
-
-  const rouletteColumns = await all('PRAGMA table_info(roulette_prizes)');
-  if (!rouletteColumns.some((column) => column.name === 'wheel_type')) {
-    await run("ALTER TABLE roulette_prizes ADD COLUMN wheel_type TEXT NOT NULL DEFAULT 'prize'");
-  }
-  if (!rouletteColumns.some((column) => column.name === 'coin_type')) {
-    await run("ALTER TABLE roulette_prizes ADD COLUMN coin_type TEXT NOT NULL DEFAULT 'bronze'");
-  }
-  if (!rouletteColumns.some((column) => column.name === 'probability')) {
-    await run('ALTER TABLE roulette_prizes ADD COLUMN probability REAL NOT NULL DEFAULT 1');
-  }
-  await run("DELETE FROM roulette_prizes WHERE prize_type NOT IN ('item', 'pokemon')");
-
-  const userCount = await get('SELECT COUNT(*) AS count FROM users');
-  if (isProduction) {
-    const demoUser = await get('SELECT password_hash FROM users WHERE username = ?', ['AshManzana']);
-    if (demoUser && await bcrypt.compare('123456', demoUser.password_hash)) {
-      throw new Error('La base de producción conserva la contraseña conocida de la cuenta demo AshManzana. Elimina o restablece esa cuenta antes de desplegar.');
-    }
-  }
-  if (!isProduction && userCount.count === 0) {
-    const passwordHash = await bcrypt.hash('123456', 10);
-    const result = await run(
-      'INSERT INTO users (username, password_hash, age, guild, starter, role_level) VALUES (?, ?, ?, ?, ?, ?)',
-      ['AshManzana', passwordHash, 18, 'Garchomp', 'Garchomp', 0],
-    );
-    await run('INSERT INTO profiles (user_id, bayas, bronze_coins, silver_coins, battle_wins, battle_losses) VALUES (?, ?, ?, ?, ?, ?)', [result.id, 640, 5, 1, 18, 6]);
-    await run('INSERT INTO inventory_items (user_id, item_name, quantity) VALUES (?, ?, ?)', [result.id, 'Baya Ziu', 1]);
-    await run('INSERT INTO inventory_items (user_id, item_name, quantity) VALUES (?, ?, ?)', [result.id, 'Poción minorista', 1]);
-    await run('INSERT INTO inventory_pokemon (user_id, pokemon_name, level) VALUES (?, ?, ?)', [result.id, 'Garchomp', 5]);
-    await run('INSERT INTO inventory_pokemon (user_id, pokemon_name, level) VALUES (?, ?, ?)', [result.id, 'Dragonite', 5]);
-  }
-
-  const usersForGuilds = await all('SELECT id, guild FROM users ORDER BY id ASC');
-  for (const member of usersForGuilds) {
-    const membership = await get('SELECT user_id FROM guild_memberships WHERE user_id = ?', [member.id]);
-    if (membership) continue;
-    const role = 'member';
-    await run('INSERT INTO guild_memberships (user_id, guild_name, role) VALUES (?, ?, ?)', [member.id, member.guild, role]);
-  }
-
-  await run(`UPDATE guild_memberships
-    SET role = CASE (SELECT role_level FROM users WHERE id = guild_memberships.user_id)
-      WHEN 2 THEN 'leader'
-      WHEN 3 THEN 'elite'
-      ELSE 'member'
-    END`);
-
-  const guildsWithMembers = await all('SELECT DISTINCT guild_name FROM guild_memberships');
-  for (const { guild_name: guildName } of guildsWithMembers) {
-    const messageCount = await get('SELECT COUNT(*) AS count FROM guild_messages WHERE guild_name = ?', [guildName]);
-    if (messageCount.count === 0) {
-      await run('INSERT INTO guild_messages (guild_name, username, message) VALUES (?, ?, ?)', [guildName, `Guía de ${guildName}`, `Bienvenidos al gremio ${guildName}. Preséntate y comparte tus aventuras con la comunidad.`]);
-    }
-  }
-
-  const announcementCount = await get('SELECT COUNT(*) AS count FROM announcements');
-  if (announcementCount.count === 0) {
-    const announcements = [
-      'Liga de verano abierta: gana bayas extra si participas esta semana.',
-      'Tienda semanal renovada con Pokémon de temporada y objetos exclusivos.',
-      'La comunidad recomienda revisar los acuerdos de privacidad antes del registro.',
-    ];
-    for (const message of announcements) await run('INSERT INTO announcements (message) VALUES (?)', [message]);
-  }
-
-  const shopCatalogCount = await get('SELECT COUNT(*) AS count FROM shop_catalog');
-  if (shopCatalogCount.count === 0) {
-    const entries = [
-      ['item', 'Baya Ziu', 35, 'Recupera energía y mejora la resistencia en combate.', 'Común', 10],
-      ['item', 'Poción minorista', 80, 'Repara pequeños daños antes del enfrentamiento.', 'Rara', 10],
-      ['item', 'Vara de relicario', 120, 'Objeto especial para entrenadores de la comunidad.', 'Épica', 5],
-      ['pokemon', 'Dragonite', 240, 'Disponible en la semana comunitaria.', 'Épica', 1],
-      ['pokemon', 'Dragapult', 260, 'Disponible en la semana comunitaria.', 'Legendaria', 1],
-      ['pokemon', 'Metagross', 220, 'Disponible en la semana comunitaria.', 'Rara', 1],
-    ];
-    for (const [category, name, price, description, rarity, quantity] of entries) {
-      await run('INSERT INTO shop_catalog (category, name, price, description, rarity, quantity) VALUES (?, ?, ?, ?, ?, ?)', [category, name, price, description, rarity, quantity]);
-    }
-  }
-
-  const defaultRoulettePrizes = {
-    bronze: {
-      item: [['Baya Ziu', 50], ['Poción minorista', 35], ['Vara de relicario', 15]],
-      pokemon: [['Dragonite', 50], ['Dragapult', 30], ['Metagross', 20]],
-    },
-    silver: {
-      item: [['Superpoción', 50], ['Caramelo Raro', 35], ['Master Ball', 15]],
-      pokemon: [['Tyranitar', 50], ['Salamence', 30], ['Garchomp', 20]],
-    },
-    gold: {
-      item: [['Cápsula Dorada', 50], ['Parche Habilidad', 35], ['Cristal Z', 15]],
-      pokemon: [['Metagross', 50], ['Dragapult', 30], ['Dragonite', 20]],
-    },
-    diamond: {
-      item: [['Master Ball', 50], ['Parche Habilidad', 35], ['Vara de relicario', 15]],
-      pokemon: [['Garchomp', 50], ['Dragapult', 30], ['Dragonite', 20]],
-    },
-  };
-  const categoryCount = await get("SELECT COUNT(*) AS count FROM roulette_prizes WHERE wheel_type = 'category'");
-  if (!categoryCount.count) {
-    await run('INSERT INTO roulette_prizes (wheel_type, coin_type, prize_type, name, amount, rarity, enabled, probability) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', ['category', 'bronze', 'item', 'Objetos', 1, 'Común', 1, 50]);
-    await run('INSERT INTO roulette_prizes (wheel_type, coin_type, prize_type, name, amount, rarity, enabled, probability) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', ['category', 'bronze', 'pokemon', 'Pokémon', 1, 'Común', 1, 50]);
-  }
-  for (const [coinType, categories] of Object.entries(defaultRoulettePrizes)) {
-    for (const [prizeType, prizes] of Object.entries(categories)) {
-      const group = await get('SELECT COUNT(*) AS count FROM roulette_prizes WHERE wheel_type = ? AND coin_type = ? AND prize_type = ?', ['prize', coinType, prizeType]);
-      if (group.count) continue;
-      for (const [name, probability] of prizes) {
-        await run('INSERT INTO roulette_prizes (wheel_type, coin_type, prize_type, name, amount, rarity, enabled, probability) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', ['prize', coinType, prizeType, name, 1, 'Común', 1, probability]);
-      }
-    }
-  }
-
 };
 
 const createToken = (user) => jwt.sign({ id: user.id, username: user.username }, jwtSecret, { expiresIn: '24h' });
@@ -586,7 +368,7 @@ const getEligibleOpponents = async (userId, scope) => {
   if (!currentUser) return [];
   const comparison = scope === 'guild' ? '= ?' : '<> ?';
   return all(
-    `SELECT id, username, guild FROM users WHERE id <> ? AND guild ${comparison} ORDER BY username COLLATE NOCASE`,
+    `SELECT id, username, guild FROM users WHERE id <> ? AND guild ${comparison} ORDER BY LOWER(username)`,
     [userId, currentUser.guild],
   );
 };
@@ -621,7 +403,7 @@ app.post('/api/auth/register', registrationRateLimit, async (req, res) => {
 
   try {
     const passwordHash = await bcrypt.hash(password, 10);
-    const result = await run('INSERT INTO users (username, password_hash, age, guild, starter, role_level, terms_version, terms_accepted_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)', [cleanUsername, passwordHash, numericAge, guild, starterSpecies.name, 4, termsVersion]);
+    const result = await run('INSERT INTO users (username, password_hash, age, guild, starter, role_level, terms_version, terms_accepted_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) RETURNING id', [cleanUsername, passwordHash, numericAge, guild, starterSpecies.name, 4, termsVersion]);
     await run('INSERT INTO profiles (user_id, bayas, bronze_coins) VALUES (?, ?, ?)', [result.id, 150, 2]);
     await run('INSERT INTO inventory_items (user_id, item_name, quantity) VALUES (?, ?, ?)', [result.id, 'Baya de inicio', 1]);
     await run('INSERT INTO inventory_pokemon (user_id, pokemon_name, level) VALUES (?, ?, ?)', [result.id, starter, 5]);
@@ -633,7 +415,7 @@ app.post('/api/auth/register', registrationRateLimit, async (req, res) => {
     const user = await get('SELECT id, username FROM users WHERE id = ?', [result.id]);
     res.status(201).json({ token: createToken(user), user: await getProfile(result.id) });
   } catch (error) {
-    if (error.code === 'SQLITE_CONSTRAINT') return res.status(409).json({ error: 'El usuario ya está registrado.' });
+    if (error.code === '23505') return res.status(409).json({ error: 'El usuario ya está registrado.' });
     console.error(error);
     res.status(500).json({ error: 'No se pudo crear la cuenta.' });
   }
@@ -642,7 +424,7 @@ app.post('/api/auth/register', registrationRateLimit, async (req, res) => {
 app.post('/api/auth/login', loginRateLimit, async (req, res) => {
   const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  const user = username ? await get('SELECT id, username, password_hash FROM users WHERE username = ?', [username]) : null;
+  const user = username ? await get('SELECT id, username, password_hash FROM users WHERE LOWER(username) = LOWER(?)', [username]) : null;
   if (!user || !(await bcrypt.compare(password, user.password_hash))) return res.status(401).json({ error: 'Credenciales incorrectas.' });
   res.json({ token: createToken(user), user: await getProfile(user.id) });
 });
@@ -651,7 +433,7 @@ app.get('/api/profile', authenticate, async (req, res) => res.json(await getProf
 
 app.get('/api/account/deletion-request', authenticate, async (req, res) => {
   const request = await get(
-    `SELECT id, reason, created_at AS createdAt
+    `SELECT id, reason, created_at AS "createdAt"
      FROM account_deletion_requests
      WHERE user_id = ?`,
     [req.auth.id],
@@ -676,11 +458,11 @@ app.post('/api/account/deletion-requests', authenticate, async (req, res) => {
     if (existing) return { status: 409, error: 'Ya existe una solicitud de supresión pendiente para esta cuenta.' };
 
     const inserted = await run(
-      'INSERT INTO account_deletion_requests (user_id, reason) VALUES (?, ?)',
+      'INSERT INTO account_deletion_requests (user_id, reason) VALUES (?, ?) RETURNING id',
       [req.auth.id, reason],
     );
     const request = await get(
-      `SELECT id, reason, created_at AS createdAt
+      `SELECT id, reason, created_at AS "createdAt"
        FROM account_deletion_requests
        WHERE id = ?`,
       [inserted.id],
@@ -800,7 +582,7 @@ app.post('/api/profile/pokemon-evolve', authenticate, async (req, res) => {
 
     const ownedPokemon = await get(
       `SELECT id FROM inventory_pokemon
-       WHERE user_id = ? AND pokemon_name = ? COLLATE NOCASE AND shiny = ?
+       WHERE user_id = ? AND LOWER(pokemon_name) = LOWER(?) AND shiny = ?
        ORDER BY CASE WHEN level = ? THEN 0 ELSE 1 END, id LIMIT 1`,
       [req.auth.id, pokemon.species, pokemon.shiny ? 1 : 0, pokemon.level],
     );
@@ -846,7 +628,7 @@ app.get('/api/shop/catalog', authenticate, async (_req, res) => {
     `SELECT id, category, name, price, description, rarity, quantity, shiny
      FROM shop_catalog
      WHERE enabled = 1
-     ORDER BY category, name COLLATE NOCASE`,
+     ORDER BY category, LOWER(name)`,
   );
   res.json({ shopCatalog });
 });
@@ -864,23 +646,23 @@ app.get('/api/admin/dashboard', authenticate, async (req, res) => {
     return res.status(403).json({ error: 'No tienes permisos de administración.' });
   }
 
-  const announcements = await all('SELECT id, message, image_data AS imageData FROM announcements ORDER BY id DESC');
+  const announcements = await all('SELECT id, message, image_data AS "imageData" FROM announcements ORDER BY id DESC');
   const shopCatalog = await all('SELECT id, category, name, price, description, rarity, quantity, shiny, enabled FROM shop_catalog ORDER BY category, id');
-  const roulettePrizes = await all('SELECT id, wheel_type AS wheelType, coin_type AS coinType, prize_type AS prizeType, name, amount, rarity, probability, enabled FROM roulette_prizes ORDER BY id');
+  const roulettePrizes = await all('SELECT id, wheel_type AS "wheelType", coin_type AS "coinType", prize_type AS "prizeType", name, amount, rarity, probability, enabled FROM roulette_prizes ORDER BY id');
   const sanctions = await all(
-    `SELECT s.id, s.user_id AS userId, s.sanction_type AS sanctionType, s.reason, s.created_at AS createdAt,
+    `SELECT s.id, s.user_id AS "userId", s.sanction_type AS "sanctionType", s.reason, s.created_at AS "createdAt",
             u.username AS username
      FROM user_sanctions s
      JOIN users u ON u.id = s.user_id
      ORDER BY s.id DESC`,
   );
   const users = await all(
-    `SELECT id, username, age, guild, starter, role_level AS roleLevel
+    `SELECT id, username, age, guild, starter, role_level AS "roleLevel"
      FROM users
-     ORDER BY role_level ASC, username COLLATE NOCASE ASC`,
+     ORDER BY role_level ASC, LOWER(username) ASC`,
   );
   const accountDeletionRequests = await all(
-    `SELECT r.id, r.user_id AS userId, u.username, u.guild, r.reason, r.created_at AS createdAt
+    `SELECT r.id, r.user_id AS "userId", u.username, u.guild, r.reason, r.created_at AS "createdAt"
      FROM account_deletion_requests r
      JOIN users u ON u.id = r.user_id
      ORDER BY r.created_at ASC, r.id ASC`,
@@ -919,7 +701,7 @@ app.post('/api/admin/announcements', authenticate, async (req, res) => {
       await run('INSERT INTO announcements (message, image_data) VALUES (?, ?)', [entry.message, entry.imageData]);
     }
   });
-  res.json({ success: true, announcements: await all('SELECT id, message, image_data AS imageData FROM announcements ORDER BY id DESC') });
+  res.json({ success: true, announcements: await all('SELECT id, message, image_data AS "imageData" FROM announcements ORDER BY id DESC') });
 });
 
 app.post('/api/admin/shop', authenticate, async (req, res) => {
@@ -1043,12 +825,12 @@ app.post('/api/admin/roulette', authenticate, async (req, res) => {
     }
   });
 
-  res.json({ success: true, roulettePrizes: await all('SELECT id, wheel_type AS wheelType, coin_type AS coinType, prize_type AS prizeType, name, amount, rarity, probability, enabled FROM roulette_prizes ORDER BY id') });
+  res.json({ success: true, roulettePrizes: await all('SELECT id, wheel_type AS "wheelType", coin_type AS "coinType", prize_type AS "prizeType", name, amount, rarity, probability, enabled FROM roulette_prizes ORDER BY id') });
 });
 
 app.get('/api/roulette/config', authenticate, async (_req, res) => {
   const entries = await all(
-    `SELECT id, wheel_type AS wheelType, coin_type AS coinType, prize_type AS prizeType, name, amount, rarity, probability
+    `SELECT id, wheel_type AS "wheelType", coin_type AS "coinType", prize_type AS "prizeType", name, amount, rarity, probability
      FROM roulette_prizes
      WHERE enabled = 1 AND probability > 0
      ORDER BY id`,
@@ -1060,7 +842,7 @@ app.get('/api/roulette/config', authenticate, async (_req, res) => {
 });
 
 app.post('/api/roulette/category-spin', authenticate, async (req, res) => {
-  const categories = await all("SELECT id, prize_type AS prizeType, probability FROM roulette_prizes WHERE wheel_type = 'category' AND enabled = 1 AND probability > 0");
+  const categories = await all('SELECT id, prize_type AS "prizeType", probability FROM roulette_prizes WHERE wheel_type = \'category\' AND enabled = 1 AND probability > 0');
   if (!categories.length) return res.status(503).json({ error: 'La ruleta de categorías no tiene resultados configurados.' });
   const category = chooseWeightedEntry(categories);
   const selectionToken = jwt.sign({ userId: req.auth.id, rouletteCategory: category.prizeType }, jwtSecret, { expiresIn: '1h' });
@@ -1088,14 +870,14 @@ app.post('/api/roulette/spin', authenticate, async (req, res) => {
     if (!profile || profile.balance < 1) return { status: 400, error: `No tienes monedas de ${coinType}.` };
     const category = await get("SELECT id FROM roulette_prizes WHERE wheel_type = 'category' AND prize_type = ? AND enabled = 1 AND probability > 0 LIMIT 1", [prizeType]);
     if (!category) return { status: 400, error: 'Esa categoría no está activa en la ruleta inicial.' };
-    const prizeEntries = await all("SELECT id, prize_type AS prizeType, name, amount, rarity, probability FROM roulette_prizes WHERE wheel_type = 'prize' AND coin_type = ? AND prize_type = ? AND enabled = 1 AND probability > 0", [coinType, prizeType]);
+    const prizeEntries = await all('SELECT id, prize_type AS "prizeType", name, amount, rarity, probability FROM roulette_prizes WHERE wheel_type = \'prize\' AND coin_type = ? AND prize_type = ? AND enabled = 1 AND probability > 0', [coinType, prizeType]);
     if (!prizeEntries.length) return { status: 503, error: `La ruleta de ${coinType} no tiene premios activos de ${prizeType}.` };
     const prize = chooseWeightedEntry(prizeEntries);
     await run(`UPDATE profiles SET ${coinColumn} = ${coinColumn} - 1 WHERE user_id = ?`, [req.auth.id]);
     if (prize.prizeType === 'item') {
       await run(
         `INSERT INTO inventory_items (user_id, item_name, quantity) VALUES (?, ?, ?)
-         ON CONFLICT (user_id, item_name) DO UPDATE SET quantity = quantity + excluded.quantity`,
+         ON CONFLICT (user_id, item_name) DO UPDATE SET quantity = inventory_items.quantity + excluded.quantity`,
         [req.auth.id, prize.name, prize.amount],
       );
     } else {
@@ -1169,11 +951,11 @@ app.delete('/api/admin/users/:id', authenticate, async (req, res) => {
     }
 
     const chatMessages = await run(
-      'DELETE FROM chat_messages WHERE user_id = ? OR (user_id IS NULL AND username = ? COLLATE NOCASE)',
+      'DELETE FROM chat_messages WHERE user_id = ? OR (user_id IS NULL AND LOWER(username) = LOWER(?))',
       [targetUserId, targetUser.username],
     );
     const guildMessages = await run(
-      'DELETE FROM guild_messages WHERE user_id = ? OR (user_id IS NULL AND username = ? COLLATE NOCASE)',
+      'DELETE FROM guild_messages WHERE user_id = ? OR (user_id IS NULL AND LOWER(username) = LOWER(?))',
       [targetUserId, targetUser.username],
     );
     await run('DELETE FROM users WHERE id = ?', [targetUserId]);
@@ -1198,7 +980,7 @@ app.get('/api/users', authenticate, async (req, res) => {
   const users = await all(
     `SELECT id, username, age, guild, starter, role_level
      FROM users
-     ORDER BY role_level ASC, username COLLATE NOCASE ASC`,
+     ORDER BY role_level ASC, LOWER(username) ASC`,
   );
 
   res.json({ users: users.map((user) => ({ ...user, roleLevel: Number(user.role_level) })) });
@@ -1246,7 +1028,7 @@ app.post('/api/users/role', authenticate, async (req, res) => {
   const users = await all(
     `SELECT id, username, age, guild, starter, role_level
      FROM users
-     ORDER BY role_level ASC, username COLLATE NOCASE ASC`,
+     ORDER BY role_level ASC, LOWER(username) ASC`,
   );
 
   res.json({
@@ -1267,14 +1049,14 @@ const getCurrentGuild = async (userId) => {
   const members = await all(
     `SELECT u.username, u.guild AS guild, u.role_level, COALESCE(gm.role, 'member') AS role
      FROM users u LEFT JOIN guild_memberships gm ON gm.user_id = u.id
-     WHERE u.guild = ? ORDER BY CASE COALESCE(gm.role, 'member') WHEN 'leader' THEN 0 WHEN 'elite' THEN 1 ELSE 2 END, u.username COLLATE NOCASE`,
+     WHERE u.guild = ? ORDER BY CASE COALESCE(gm.role, 'member') WHEN 'leader' THEN 0 WHEN 'elite' THEN 1 ELSE 2 END, LOWER(u.username)`,
     [currentUser.name],
   );
   const messages = await all(
-    `SELECT gm.username AS user, gm.message, gm.created_at AS createdAt,
-            COALESCE(membership.role, 'member') AS guildRole, CASE WHEN gm.user_id IS NULL THEN 1 ELSE 0 END AS system
+    `SELECT gm.username AS user, gm.message, gm.created_at AS "createdAt",
+             COALESCE(membership.role, 'member') AS "guildRole", CASE WHEN gm.user_id IS NULL THEN 1 ELSE 0 END AS system
      FROM guild_messages gm LEFT JOIN guild_memberships membership ON membership.user_id = gm.user_id
-     WHERE gm.guild_name = ? ORDER BY gm.id DESC LIMIT 100`,
+     WHERE gm.guild_name = ? ORDER BY gm.user_id DESC LIMIT 100`,
     [currentUser.name],
   );
 
@@ -1314,7 +1096,7 @@ app.post('/api/guilds/roles', authenticate, async (req, res) => {
   const leader = await get('SELECT guild_name, role FROM guild_memberships WHERE user_id = ?', [req.auth.id]);
   if (leader?.role !== 'leader') return res.status(403).json({ error: 'Solo el líder puede gestionar el Alto Mando.' });
   const target = await get(
-    'SELECT u.id, gm.role FROM users u JOIN guild_memberships gm ON gm.user_id = u.id WHERE u.username = ? AND u.guild = ? AND gm.guild_name = ?',
+    'SELECT u.id, gm.role FROM users u JOIN guild_memberships gm ON gm.user_id = u.id WHERE LOWER(u.username) = LOWER(?) AND u.guild = ? AND gm.guild_name = ?',
     [username, leader.guild_name, leader.guild_name],
   );
   if (!target) return res.status(404).json({ error: 'Ese miembro no pertenece a tu gremio.' });
@@ -1324,11 +1106,11 @@ app.post('/api/guilds/roles', authenticate, async (req, res) => {
   res.json(await getCurrentGuild(req.auth.id));
 });
 
-app.get('/api/announcements', async (_req, res) => res.json(await all('SELECT id, message, image_data AS imageData FROM announcements ORDER BY id DESC')));
+app.get('/api/announcements', async (_req, res) => res.json(await all('SELECT id, message, image_data AS "imageData" FROM announcements ORDER BY id DESC')));
 
 const getGlobalChatMessages = () => all(
-  `SELECT c.username AS user, c.message, c.created_at AS createdAt,
-          COALESCE(c.guild_name, u.guild) AS guild, COALESCE(gm.role, 'member') AS guildRole,
+  `SELECT c.username AS user, c.message, c.created_at AS "createdAt",
+         COALESCE(c.guild_name, u.guild) AS guild, COALESCE(gm.role, 'member') AS "guildRole",
           u.starter AS starter
    FROM chat_messages c LEFT JOIN users u ON u.id = c.user_id
    LEFT JOIN guild_memberships gm ON gm.user_id = u.id ORDER BY c.id ASC`,
@@ -1357,11 +1139,11 @@ app.get('/api/battles/opponents', authenticate, async (req, res) => {
 });
 
 app.get('/api/battles/requests', authenticate, async (req, res) => {
-  await run("UPDATE battle_requests SET status = 'expired', updated_at = CURRENT_TIMESTAMP WHERE status = 'pending' AND created_at < datetime('now', '-10 minutes')");
+  await run("UPDATE battle_requests SET status = 'expired', updated_at = CURRENT_TIMESTAMP WHERE status = 'pending' AND created_at::timestamp < CURRENT_TIMESTAMP - INTERVAL '10 minutes'");
   const requests = await all(
-    `SELECT b.id, b.challenger_id AS challengerId, b.opponent_id AS opponentId, b.scope,
-            b.status, b.p1_species AS challengerPokemon, b.p1_shiny AS challengerShiny,
-            b.created_at AS createdAt, challenger.username AS challengerName, opponent.username AS opponentName
+    `SELECT b.id, b.challenger_id AS "challengerId", b.opponent_id AS "opponentId", b.scope,
+            b.status, b.p1_species AS "challengerPokemon", b.p1_shiny AS "challengerShiny",
+            b.created_at AS "createdAt", challenger.username AS "challengerName", opponent.username AS "opponentName"
      FROM battle_requests b
      JOIN users challenger ON challenger.id = b.challenger_id
      JOIN users opponent ON opponent.id = b.opponent_id
@@ -1441,7 +1223,7 @@ app.get('/api/battles/:id/messages', authenticate, async (req, res) => {
   const battle = await get('SELECT id, status FROM battle_requests WHERE id = ?', [Number(req.params.id)]);
   if (!battle) return res.status(404).json({ error: 'No se encontró ese combate.' });
   const messages = await all(
-    `SELECT m.id, m.message, m.created_at AS createdAt, u.username AS username
+    `SELECT m.id, m.message, m.created_at AS "createdAt", u.username AS username
      FROM battle_messages m JOIN users u ON u.id = m.user_id
      WHERE m.battle_id = ? ORDER BY m.id DESC LIMIT 100`,
     [battle.id],
@@ -1487,7 +1269,7 @@ app.post('/api/battles/requests', authenticate, async (req, res) => {
   }
 
   const result = await withTransaction(async () => {
-    await run("UPDATE battle_requests SET status = 'expired', updated_at = CURRENT_TIMESTAMP WHERE status = 'pending' AND created_at < datetime('now', '-10 minutes')");
+    await run("UPDATE battle_requests SET status = 'expired', updated_at = CURRENT_TIMESTAMP WHERE status = 'pending' AND created_at::timestamp < CURRENT_TIMESTAMP - INTERVAL '10 minutes'");
     const busy = await get(
       "SELECT id FROM battle_requests WHERE status IN ('pending', 'active') AND (challenger_id IN (?, ?) OR opponent_id IN (?, ?)) LIMIT 1",
       [req.auth.id, opponentId, req.auth.id, opponentId],
@@ -1495,7 +1277,7 @@ app.post('/api/battles/requests', authenticate, async (req, res) => {
     if (busy) return { error: 'Tú o ese rival ya tienen un desafío pendiente o un combate activo.' };
     const created = await run(
       `INSERT INTO battle_requests (challenger_id, opponent_id, scope, challenger_team, p1_species, p1_shiny)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
       [req.auth.id, opponentId, scope, JSON.stringify(team), team[0].species, team[0].shiny ? 1 : 0],
     );
     return { id: created.id };
@@ -1592,7 +1374,7 @@ app.post('/api/battles/training', authenticate, async (req, res) => {
     const created = await run(
       `INSERT INTO training_battles
        (user_id, difficulty, level_band, challenger_team, opponent_team, battle_state, p1_species, p1_shiny, p2_species, p2_shiny)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
       [
         req.auth.id,
         difficulty,
@@ -1808,20 +1590,20 @@ app.post('/api/shop/items', authenticate, async (req, res) => {
     await run('UPDATE profiles SET bayas = bayas - ? WHERE user_id = ?', [item.price, req.auth.id]);
     await run(
       `INSERT INTO inventory_items (user_id, item_name, quantity) VALUES (?, ?, 1)
-       ON CONFLICT (user_id, item_name) DO UPDATE SET quantity = quantity + 1`,
+       ON CONFLICT (user_id, item_name) DO UPDATE SET quantity = inventory_items.quantity + 1`,
       [req.auth.id, item.name],
     );
     return { status: 200 };
   });
   if (result.status !== 200) return res.status(result.status).json({ error: result.error });
-  res.json({ user: await getProfile(req.auth.id), shopCatalog: await all('SELECT id, category, name, price, description, rarity, quantity, shiny FROM shop_catalog WHERE enabled = 1 ORDER BY category, name COLLATE NOCASE') });
+  res.json({ user: await getProfile(req.auth.id), shopCatalog: await all('SELECT id, category, name, price, description, rarity, quantity, shiny FROM shop_catalog WHERE enabled = 1 ORDER BY category, LOWER(name)') });
 });
 
 app.post('/api/shop/pokemon', authenticate, async (req, res) => {
   const pokemonName = String(req.body.name || '').trim();
   if (!pokemonName) return res.status(404).json({ error: 'Pokémon no encontrado.' });
   const result = await withTransaction(async () => {
-    const pokemon = await get('SELECT id, name, price, shiny FROM shop_catalog WHERE category = ? AND name = ? COLLATE NOCASE AND enabled = 1', ['pokemon', pokemonName]);
+    const pokemon = await get('SELECT id, name, price, shiny FROM shop_catalog WHERE category = ? AND LOWER(name) = LOWER(?) AND enabled = 1', ['pokemon', pokemonName]);
     if (!pokemon) return { status: 404, error: 'Pokémon no disponible en la tienda.' };
     const ownedPokemon = await get('SELECT 1 FROM inventory_pokemon WHERE user_id = ? AND LOWER(pokemon_name) = LOWER(?) LIMIT 1', [req.auth.id, pokemon.name]);
     if (ownedPokemon) return { status: 409, error: 'Ya tienes este Pokémon en tu cuenta.' };
@@ -1834,7 +1616,7 @@ app.post('/api/shop/pokemon', authenticate, async (req, res) => {
     return { status: 200 };
   });
   if (result.status !== 200) return res.status(result.status).json({ error: result.error });
-  res.json({ user: await getProfile(req.auth.id), shopCatalog: await all('SELECT id, category, name, price, description, rarity, quantity, shiny FROM shop_catalog WHERE enabled = 1 ORDER BY category, name COLLATE NOCASE') });
+  res.json({ user: await getProfile(req.auth.id), shopCatalog: await all('SELECT id, category, name, price, description, rarity, quantity, shiny FROM shop_catalog WHERE enabled = 1 ORDER BY category, LOWER(name)') });
 });
 
 app.use((error, _req, res, next) => {

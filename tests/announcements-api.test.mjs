@@ -1,15 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
-import { createRequire } from 'node:module'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
+import { createPostgresDatabase, runSql } from './helpers/postgres.mjs'
 
-const require = createRequire(new URL('../server.cjs', import.meta.url))
-const sqlite3 = require('sqlite3').verbose()
 const backendPath = fileURLToPath(new URL('../server.cjs', import.meta.url))
 
 const reservePort = async () => {
@@ -20,25 +15,18 @@ const reservePort = async () => {
   return port
 }
 
-const runSql = (database, sql, params = []) => new Promise((resolve, reject) => {
-  database.run(sql, params, (error) => error ? reject(error) : resolve())
-})
-
 test('las herramientas de administración conservan anuncios e integran sanciones', { timeout: 40000 }, async (context) => {
-  const directory = mkdtempSync(join(tmpdir(), 'manzana-announcements-test-'))
-  const databasePath = join(directory, 'announcements.sqlite')
+  const database = await createPostgresDatabase()
   const port = await reservePort()
   const baseUrl = `http://127.0.0.1:${port}/api`
-  const previousDatabase = new sqlite3.Database(databasePath)
-  await runSql(previousDatabase, `CREATE TABLE announcements (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+  await database.pool.query(`CREATE TABLE announcements (
+    id SERIAL PRIMARY KEY,
     message TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   )`)
-  await new Promise((resolve, reject) => previousDatabase.close((error) => error ? reject(error) : resolve()))
 
   const server = spawn(process.execPath, [backendPath], {
-    env: { ...process.env, PORT: String(port), DATABASE_PATH: databasePath, JWT_SECRET: 'announcements-test-secret' },
+    env: { ...process.env, PORT: String(port), DATABASE_URL: database.databaseUrl, JWT_SECRET: 'announcements-test-secret' },
     stdio: ['ignore', 'ignore', 'pipe'],
   })
   let serverError = ''
@@ -50,7 +38,7 @@ test('las herramientas de administración conservan anuncios e integran sancione
       server.kill('SIGTERM')
       await new Promise((resolve) => server.once('exit', resolve))
     }
-    rmSync(directory, { recursive: true, force: true })
+    await database.close()
   })
 
   let isReady = false
@@ -89,9 +77,7 @@ test('las herramientas de administración conservan anuncios e integran sancione
   })
   assert.equal(registered.status, 201, JSON.stringify(registered.body))
 
-  const database = new sqlite3.Database(databasePath)
-  await runSql(database, 'UPDATE users SET role_level = 1 WHERE id = ?', [registered.body.user.id])
-  await new Promise((resolve, reject) => database.close((error) => error ? reject(error) : resolve()))
+  await runSql(database.pool, 'UPDATE users SET role_level = 1 WHERE id = ?', [registered.body.user.id])
 
   const login = await request('/auth/login', { username: 'AnnouncementAdmin', password: 'test-password' })
   assert.equal(login.status, 200)

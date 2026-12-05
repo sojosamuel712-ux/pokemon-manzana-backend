@@ -1,15 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
-import { createRequire } from 'node:module'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
+import { createPostgresDatabase, getSql, runSql } from './helpers/postgres.mjs'
 
-const require = createRequire(new URL('../server.cjs', import.meta.url))
-const sqlite3 = require('sqlite3').verbose()
 const backendPath = fileURLToPath(new URL('../server.cjs', import.meta.url))
 
 const reservePort = async () => {
@@ -20,23 +15,11 @@ const reservePort = async () => {
   return port
 }
 
-const runSql = (database, sql, params = []) => new Promise((resolve, reject) => {
-  database.run(sql, params, function onRun(error) {
-    if (error) reject(error)
-    else resolve({ id: this.lastID, changes: this.changes })
-  })
-})
-
-const getSql = (database, sql, params = []) => new Promise((resolve, reject) => {
-  database.get(sql, params, (error, row) => error ? reject(error) : resolve(row))
-})
-
 test('la supresión administrativa elimina datos relacionados e invalida sesiones', { timeout: 30000 }, async (context) => {
-  const directory = mkdtempSync(join(tmpdir(), 'manzana-account-deletion-'))
-  const databasePath = join(directory, 'accounts.sqlite')
+  const database = await createPostgresDatabase()
   const port = await reservePort()
   const server = spawn(process.execPath, [backendPath], {
-    env: { ...process.env, PORT: String(port), DATABASE_PATH: databasePath, JWT_SECRET: 'account-deletion-test-secret' },
+    env: { ...process.env, PORT: String(port), DATABASE_URL: database.databaseUrl, JWT_SECRET: 'account-deletion-test-secret' },
     stdio: ['ignore', 'ignore', 'pipe'],
   })
   let serverError = ''
@@ -48,7 +31,7 @@ test('la supresión administrativa elimina datos relacionados e invalida sesione
       server.kill('SIGTERM')
       await new Promise((resolve) => server.once('exit', resolve))
     }
-    rmSync(directory, { recursive: true, force: true })
+    await database.close()
   })
 
   const baseUrl = `http://127.0.0.1:${port}/api`
@@ -89,6 +72,12 @@ test('la supresión administrativa elimina datos relacionados e invalida sesione
 
   const admin = await register('AccountAdmin')
   assert.equal(admin.status, 201, JSON.stringify(admin.body))
+  const duplicateUsername = await register('accountadmin')
+  assert.equal(duplicateUsername.status, 409)
+  const caseInsensitiveLogin = await request('/auth/login', {
+    body: { username: 'accountadmin', password: 'secure-test-password' },
+  })
+  assert.equal(caseInsensitiveLogin.status, 200)
   const peer = await register('BattlePeer')
   assert.equal(peer.status, 201, JSON.stringify(peer.body))
   const target = await register('DeleteTarget')
@@ -97,35 +86,33 @@ test('la supresión administrativa elimina datos relacionados e invalida sesione
   const nonAdminDelete = await request(`/admin/users/${target.body.user.id}`, { token: peer.body.token, method: 'DELETE' })
   assert.equal(nonAdminDelete.status, 403)
 
-  const database = new sqlite3.Database(databasePath)
-  await runSql(database, 'UPDATE users SET role_level = 1 WHERE id = ?', [admin.body.user.id])
-  await runSql(database, 'UPDATE users SET role_level = 1 WHERE id = ?', [peer.body.user.id])
-  await runSql(database, 'INSERT INTO inventory_items (user_id, item_name, quantity) VALUES (?, ?, ?)', [target.body.user.id, 'Poción', 4])
-  await runSql(database, 'INSERT INTO inventory_pokemon (user_id, pokemon_name, level) VALUES (?, ?, ?)', [target.body.user.id, 'Pikachu', 10])
-  await runSql(database, 'INSERT INTO pokemon_rosters (user_id, roster_json) VALUES (?, ?)', [target.body.user.id, '{"team":[],"pc":[]}'])
-  await runSql(database, 'INSERT INTO chat_messages (user_id, username, message) VALUES (?, ?, ?)', [target.body.user.id, 'DeleteTarget', 'Mensaje que se debe borrar'])
-  await runSql(database, 'INSERT INTO guild_messages (guild_name, user_id, username, message) VALUES (?, ?, ?, ?)', ['Garchomp', target.body.user.id, 'DeleteTarget', 'Mensaje del gremio que se debe borrar'])
+  const pool = database.pool
+  await runSql(pool, 'UPDATE users SET role_level = 1 WHERE id = ?', [admin.body.user.id])
+  await runSql(pool, 'UPDATE users SET role_level = 1 WHERE id = ?', [peer.body.user.id])
+  await runSql(pool, 'INSERT INTO inventory_items (user_id, item_name, quantity) VALUES (?, ?, ?)', [target.body.user.id, 'Poción', 4])
+  await runSql(pool, 'INSERT INTO inventory_pokemon (user_id, pokemon_name, level) VALUES (?, ?, ?)', [target.body.user.id, 'Pikachu', 10])
+  await runSql(pool, 'INSERT INTO pokemon_rosters (user_id, roster_json) VALUES (?, ?)', [target.body.user.id, '{"team":[],"pc":[]}'])
+  await runSql(pool, 'INSERT INTO chat_messages (user_id, username, message) VALUES (?, ?, ?)', [target.body.user.id, 'DeleteTarget', 'Mensaje que se debe borrar'])
+  await runSql(pool, 'INSERT INTO guild_messages (guild_name, user_id, username, message) VALUES (?, ?, ?, ?)', ['Garchomp', target.body.user.id, 'DeleteTarget', 'Mensaje del gremio que se debe borrar'])
   const battle = await runSql(
-    database,
+    pool,
     `INSERT INTO battle_requests (challenger_id, opponent_id, scope, status, challenger_team, p1_species)
-     VALUES (?, ?, 'community', 'finished', '{}', 'Bulbasaur')`,
+     VALUES (?, ?, 'community', 'finished', '{}', 'Bulbasaur') RETURNING id`,
     [target.body.user.id, peer.body.user.id],
   )
-  await runSql(database, 'INSERT INTO battle_messages (battle_id, user_id, message) VALUES (?, ?, ?)', [battle.id, peer.body.user.id, 'Chat de combate'])
+  await runSql(pool, 'INSERT INTO battle_messages (battle_id, user_id, message) VALUES (?, ?, ?)', [battle.id, peer.body.user.id, 'Chat de combate'])
   await runSql(
-    database,
+    pool,
     `INSERT INTO training_battles
       (user_id, difficulty, level_band, challenger_team, opponent_team, battle_state, p1_species, p2_species)
      VALUES (?, 'easy', 5, '{}', '{}', '{}', 'Bulbasaur', 'Pikachu')`,
     [target.body.user.id],
   )
   await runSql(
-    database,
+    pool,
     'INSERT INTO user_sanctions (user_id, admin_user_id, sanction_type, reason) VALUES (?, ?, ?, ?)',
     [target.body.user.id, admin.body.user.id, 'warning', 'Prueba'],
   )
-  await new Promise((resolve, reject) => database.close((error) => error ? reject(error) : resolve()))
-
   const selfDelete = await request(`/admin/users/${admin.body.user.id}`, { token: admin.body.token, method: 'DELETE' })
   assert.equal(selfDelete.status, 400)
   const systemDelete = await request('/admin/users/1', { token: admin.body.token, method: 'DELETE' })
@@ -168,7 +155,6 @@ test('la supresión administrativa elimina datos relacionados e invalida sesione
   const staleSession = await request('/profile', { token: target.body.token })
   assert.equal(staleSession.status, 401)
 
-  const verifyDb = new sqlite3.Database(databasePath)
   for (const [table, column] of [
     ['profiles', 'user_id'],
     ['inventory_items', 'user_id'],
@@ -181,22 +167,21 @@ test('la supresión administrativa elimina datos relacionados e invalida sesione
     ['chat_messages', 'user_id'],
     ['guild_messages', 'user_id'],
   ]) {
-    assert.equal((await getSql(verifyDb, `SELECT COUNT(*) AS count FROM ${table} WHERE ${column} = ?`, [target.body.user.id])).count, 0, `${table} debe quedar limpio`)
+    assert.equal((await getSql(pool, `SELECT COUNT(*) AS count FROM ${table} WHERE ${column} = ?`, [target.body.user.id])).count, 0, `${table} debe quedar limpio`)
   }
-  assert.equal((await getSql(verifyDb, 'SELECT COUNT(*) AS count FROM battle_messages WHERE battle_id = ?', [battle.id])).count, 0)
-  assert.equal((await getSql(verifyDb, 'SELECT COUNT(*) AS count FROM users WHERE id = ?', [target.body.user.id])).count, 0)
-  assert.equal((await getSql(verifyDb, 'SELECT terms_version, terms_accepted_at FROM users WHERE id = ?', [peer.body.user.id])).terms_version, '2026-11-08')
-  await new Promise((resolve, reject) => verifyDb.close((error) => error ? reject(error) : resolve()))
+  assert.equal((await getSql(pool, 'SELECT COUNT(*) AS count FROM battle_messages WHERE battle_id = ?', [battle.id])).count, 0)
+  assert.equal((await getSql(pool, 'SELECT COUNT(*) AS count FROM users WHERE id = ?', [target.body.user.id])).count, 0)
+  assert.equal((await getSql(pool, 'SELECT terms_version, terms_accepted_at FROM users WHERE id = ?', [peer.body.user.id])).terms_version, '2026-11-08')
 })
 
 test('el servidor valida edad y datos del registro fuera del formulario', { timeout: 30000 }, async (context) => {
-  const directory = mkdtempSync(join(tmpdir(), 'manzana-registration-validation-'))
+  const database = await createPostgresDatabase()
   const port = await reservePort()
   const server = spawn(process.execPath, [backendPath], {
     env: {
       ...process.env,
       PORT: String(port),
-      DATABASE_PATH: join(directory, 'validation.sqlite'),
+      DATABASE_URL: database.databaseUrl,
       JWT_SECRET: 'registration-validation-test-secret',
     },
     stdio: ['ignore', 'ignore', 'pipe'],
@@ -209,7 +194,7 @@ test('el servidor valida edad y datos del registro fuera del formulario', { time
       server.kill('SIGTERM')
       await new Promise((resolve) => server.once('exit', resolve))
     }
-    rmSync(directory, { recursive: true, force: true })
+    await database.close()
   })
 
   const baseUrl = `http://127.0.0.1:${port}/api`

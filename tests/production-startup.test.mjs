@@ -1,17 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:net'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import { createRequire } from 'node:module'
+import { createPostgresDatabase, getSql } from './helpers/postgres.mjs'
 
 const backendDirectory = fileURLToPath(new URL('../', import.meta.url))
 const backendPath = join(backendDirectory, 'server.cjs')
-const require = createRequire(new URL('../server.cjs', import.meta.url))
-const sqlite3 = require('sqlite3').verbose()
 
 const reservePort = async () => {
   const server = createServer()
@@ -21,19 +17,31 @@ const reservePort = async () => {
   return port
 }
 
-test('producción no arranca sin secretos y almacenamiento persistente configurados', () => {
+test('producción no arranca sin secretos y base PostgreSQL configurados', () => {
   const env = { ...process.env, NODE_ENV: 'production' }
   delete env.JWT_SECRET
-  delete env.DATABASE_PATH
+  delete env.DATABASE_URL
   const result = spawnSync(process.execPath, [backendPath], { cwd: backendDirectory, env, encoding: 'utf8' })
 
   assert.notEqual(result.status, 0)
   assert.match(result.stderr, /JWT_SECRET debe tener al menos 32 caracteres/)
 })
 
+test('producción informa cuando falta DATABASE_URL', () => {
+  const env = {
+    ...process.env,
+    NODE_ENV: 'production',
+    JWT_SECRET: 'production-test-secret-at-least-32-chars',
+  }
+  delete env.DATABASE_URL
+  const result = spawnSync(process.execPath, [backendPath], { cwd: backendDirectory, env, encoding: 'utf8' })
+
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /DATABASE_URL es obligatorio/)
+})
+
 test('producción sirve API y recursos sin incluir la interfaz ni crear la cuenta demo', { timeout: 30000 }, async (context) => {
-  const directory = mkdtempSync(join(tmpdir(), 'manzana-production-test-'))
-  const databasePath = join(directory, 'persistent', 'manzana.sqlite')
+  const database = await createPostgresDatabase()
   const port = await reservePort()
   const server = spawn(process.execPath, [backendPath], {
     cwd: backendDirectory,
@@ -42,7 +50,7 @@ test('producción sirve API y recursos sin incluir la interfaz ni crear la cuent
       NODE_ENV: 'production',
       PORT: String(port),
       JWT_SECRET: 'production-test-secret-at-least-32-chars',
-      DATABASE_PATH: databasePath,
+      DATABASE_URL: database.databaseUrl,
       CORS_ORIGIN: '',
     },
     stdio: ['ignore', 'ignore', 'pipe'],
@@ -56,7 +64,7 @@ test('producción sirve API y recursos sin incluir la interfaz ni crear la cuent
       server.kill('SIGTERM')
       await new Promise((resolve) => server.once('exit', resolve))
     }
-    rmSync(directory, { recursive: true, force: true })
+    await database.close()
   })
 
   const baseUrl = `http://127.0.0.1:${port}`
@@ -82,11 +90,6 @@ test('producción sirve API y recursos sin incluir la interfaz ni crear la cuent
     assert.equal(response.status, 200, `${asset} debe incluirse en el despliegue`)
   }
 
-  const database = new sqlite3.Database(databasePath)
-  const users = await new Promise((resolve, reject) => database.get(
-    'SELECT COUNT(*) AS count FROM users',
-    (error, row) => error ? reject(error) : resolve(row.count),
-  ))
-  await new Promise((resolve, reject) => database.close((error) => error ? reject(error) : resolve()))
+  const users = (await getSql(database.pool, 'SELECT COUNT(*) AS count FROM users')).count
   assert.equal(users, 0)
 })

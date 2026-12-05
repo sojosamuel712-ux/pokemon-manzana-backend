@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
+import { createPostgresDatabase } from './helpers/postgres.mjs'
 
 const backendPath = fileURLToPath(new URL('../server.cjs', import.meta.url))
 
@@ -18,10 +16,10 @@ const reservePort = async () => {
 }
 
 test('registro y login limitan solicitudes y el servidor reporta límites de JSON en formato API', { timeout: 30000 }, async (context) => {
-  const directory = mkdtempSync(join(tmpdir(), 'manzana-api-hardening-'))
+  const database = await createPostgresDatabase()
   const port = await reservePort()
   const server = spawn(process.execPath, [backendPath], {
-    env: { ...process.env, PORT: String(port), DATABASE_PATH: join(directory, 'hardening.sqlite'), JWT_SECRET: 'api-hardening-test-secret' },
+    env: { ...process.env, PORT: String(port), DATABASE_URL: database.databaseUrl, JWT_SECRET: 'api-hardening-test-secret' },
     stdio: ['ignore', 'ignore', 'pipe'],
   })
   let serverError = ''
@@ -32,7 +30,7 @@ test('registro y login limitan solicitudes y el servidor reporta límites de JSO
       server.kill('SIGTERM')
       await new Promise((resolve) => server.once('exit', resolve))
     }
-    rmSync(directory, { recursive: true, force: true })
+    await database.close()
   })
 
   const baseUrl = `http://127.0.0.1:${port}/api`
